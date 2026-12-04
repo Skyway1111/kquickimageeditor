@@ -6,7 +6,10 @@
 
 #include "annotationdocument.h"
 #include "history.h"
+#include <QList>
+#include <QPointF>
 #include <QTimer>
+#include <QVector>
 
 class SelectedItemWrapperPrivate
 {
@@ -87,6 +90,22 @@ public:
     // until the changes are committed.
     HistoryItem::shared_ptr tempItem;
     History history;
+
+    // Active creation / freehand smoothing & GPU overlay state (ABI-private).
+    bool isCreatingItem = false;
+    bool freehandPointActive = false;
+    bool freehandOverlayActive = false;
+    QPointF freehandStartPoint;
+    QPointF lastFreehandPoint;
+    QVector<QPointF> activeStrokePolyline;
+    QColor activeStrokeColor;
+    qreal activeStrokeWidth = 0;
+    bool activeStrokeShadow = false;
+    quint64 activeStrokeVersion = 0;
+    QList<AnnotationViewport *> viewports;
+
+    void notifyViewportsActiveStroke();
+    void clearActiveStrokeState();
 
     AnnotationDocumentPrivate(AnnotationDocument *q)
         : q(q)

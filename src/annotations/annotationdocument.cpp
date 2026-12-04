@@ -5,11 +5,13 @@
  */
 
 #include "annotationdocument_p.h"
+#include "annotationviewport.h"
 #include "coloradjustment.h"
 #include "utils.h"
 
 #include <QGuiApplication>
 #include <QImageReader>
+#include <QLineF>
 #include <QPainter>
 #include <QPainterPath>
 #include <QQuickItem>
@@ -17,6 +19,8 @@
 #include <QScreen>
 #include <QThread>
 #include <QTimer>
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <source_location>
 
@@ -435,8 +439,31 @@ void AnnotationDocument::applyColorAdjustment(const QMatrix4x4 &matrixArg, qreal
     d->setColorAdjustment(colorAdjustment.matrix, colorAdjustment.gamma);
 }
 
+void AnnotationDocumentPrivate::notifyViewportsActiveStroke()
+{
+    for (AnnotationViewport *vp : std::as_const(viewports)) {
+        if (vp) {
+            vp->update();
+        }
+    }
+}
+
+void AnnotationDocumentPrivate::clearActiveStrokeState()
+{
+    const bool hadOverlay = freehandOverlayActive || !activeStrokePolyline.isEmpty();
+    isCreatingItem = false;
+    freehandPointActive = false;
+    freehandOverlayActive = false;
+    activeStrokePolyline.clear();
+    if (hadOverlay) {
+        ++activeStrokeVersion;
+        notifyViewportsActiveStroke();
+    }
+}
+
 void AnnotationDocument::clearAnnotations()
 {
+    d->clearActiveStrokeState();
     auto wasModified = d->history.isModified();
     d->setTransform({});
     auto result = d->history.clearLists();
@@ -526,6 +553,9 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         if (!history.itemVisible(item)) {
             continue;
         }
+        if (freehandOverlayActive && item == history.currentItem()) {
+            continue;
+        }
         // Render the temporary item instead if this item is selected.
         const auto isSelected = item == selectedItemWrapper->d->selectedItem;
         const auto &renderedItem = isSelected ? tempItem : item;
@@ -544,9 +574,10 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         auto &highlight = std::get<Traits::Highlight::Opt>(renderedItem->traits());
         painter->setCompositionMode(highlight ? highlight->compositionMode : QPainter::CompositionMode_SourceOver);
 
-        // Draw the shadow if existent
+        // Draw the shadow if existent (skip heavy CPU StackBlur while actively dragging; baked on mouse release).
         auto &shadow = std::get<Traits::Shadow::Opt>(renderedItem->traits());
-        if (shadow && shadow->enabled) {
+        const bool deferShadow = isCreatingItem && item == history.currentItem();
+        if (shadow && shadow->enabled && !deferShadow) {
             QImage image = Utils::shapeShadow(renderedItem->traits());
             painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
             painter->drawImage({visual->rect.topLeft(), image.deviceIndependentSize()}, image);
@@ -589,8 +620,21 @@ void AnnotationDocumentPrivate::paintAnnotations(QPainter *painter, const QRegio
         }
 
         if (auto &stroke = std::get<Traits::Stroke::Opt>(renderedItem->traits())) {
-            painter->setBrush(stroke->pen.brush());
-            painter->drawPath(stroke->path);
+            if (!stroke->path.isEmpty()) {
+                painter->setBrush(stroke->pen.brush());
+                painter->drawPath(stroke->path);
+            } else if (geometry) {
+                painter->setBrush(Qt::NoBrush);
+                painter->setPen(stroke->pen);
+                const auto minPath = Traits::minPath(geometry->path);
+                painter->drawPath(minPath);
+                if (std::get<Traits::Arrow::Opt>(renderedItem->traits()).has_value() && minPath.elementCount() >= 2) {
+                    const int size = minPath.elementCount();
+                    const QLineF lastLine{minPath.elementAt(size - 2), minPath.elementAt(size - 1)};
+                    painter->drawPath(Traits::arrowHead(lastLine, stroke->pen.widthF()));
+                }
+                painter->setPen(Qt::NoPen);
+            }
         }
 
         if (auto &text = std::get<Traits::Text::Opt>(renderedItem->traits())) {
@@ -638,6 +682,7 @@ bool AnnotationDocument::isCurrentItemValid() const
 
 HistoryItem::shared_ptr AnnotationDocumentPrivate::popCurrentItem()
 {
+    clearActiveStrokeState();
     auto wasModified = history.isModified();
     auto result = history.pop();
     if (result.item) {
@@ -690,6 +735,7 @@ HistoryItem::const_shared_ptr AnnotationDocumentPrivate::itemAt(const QRectF &re
 
 void AnnotationDocument::undo()
 {
+    d->clearActiveStrokeState();
     const auto &undoList = d->history.undoList();
     const auto undoCount = undoList.size();
     if (!undoCount) {
@@ -745,6 +791,7 @@ void AnnotationDocument::undo()
 
 void AnnotationDocument::redo()
 {
+    d->clearActiveStrokeState();
     const auto &redoList = d->history.redoList();
     if (redoList.empty()) {
         return;
@@ -798,6 +845,7 @@ void AnnotationDocument::beginItem(const QPointF &point)
         return;
     }
 
+    d->clearActiveStrokeState();
     auto wasModified = d->history.isModified();
     // if the last item was not valid, discard it (for instance a rectangle with 0 size)
     if (!isCurrentItemValid()) {
@@ -859,10 +907,31 @@ void AnnotationDocument::beginItem(const QPointF &point)
 
     Traits::initOptTuple(temp.traits());
 
+    const bool isFreehandOrHighlight = isAnyOfToolType(toolType, FreehandTool, HighlighterTool);
+    const bool useGpuOverlay = toolType == FreehandTool && d->tool->strokeColor().alpha() == 255;
+
+    d->isCreatingItem = true;
+    d->freehandPointActive = isFreehandOrHighlight;
+    d->freehandStartPoint = point;
+    d->lastFreehandPoint = point;
+    if (useGpuOverlay) {
+        d->freehandOverlayActive = true;
+        d->activeStrokePolyline = {point};
+        d->activeStrokeColor = d->tool->strokeColor();
+        d->activeStrokeWidth = d->tool->strokeWidth();
+        d->activeStrokeShadow = d->tool->hasShadow();
+        ++d->activeStrokeVersion;
+    }
+
     auto newItem = std::make_shared<HistoryItem>(std::move(temp));
-    d->setRepaintRegion(newItem->renderRect());
+    if (!useGpuOverlay) {
+        d->setRepaintRegion(newItem->renderRect());
+    }
     d->addItem(newItem);
     d->selectedItemWrapper->d->setSelectedItem(newItem);
+    if (useGpuOverlay) {
+        d->notifyViewportsActiveStroke();
+    }
     if (!wasModified) {
         Q_EMIT modifiedChanged();
     }
@@ -877,10 +946,14 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
         return;
     }
 
-    d->setRepaintRegion(item->renderRect());
+    const auto toolType = d->tool->type();
+    const bool isOverlay = d->freehandOverlayActive && toolType == AnnotationTool::FreehandTool;
+    if (!isOverlay) {
+        d->setRepaintRegion(item->renderRect());
+    }
+
     auto &geometry = std::get<Traits::Geometry::Opt>(item->traits());
     auto &path = geometry->path;
-    const auto toolType = d->tool->type();
     switch (toolType) {
     case AnnotationTool::FreehandTool:
     case AnnotationTool::HighlighterTool: {
@@ -891,10 +964,45 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
                 // Make a line if we don't have one
                 path.lineTo(point);
             }
-            path.setElementPositionAt(lastIndex, point.x(), point.y());
+            path.setElementPositionAt(path.elementCount() - 1, point.x(), point.y());
+            d->lastFreehandPoint = point;
+            if (isOverlay) {
+                d->activeStrokePolyline = {QPointF(path.elementAt(0)), point};
+            }
         } else {
-            // smooth path as we go.
-            path.quadTo(lastElement, (lastElement + point) / 2);
+            const QPointF delta = point - d->lastFreehandPoint;
+            if (delta.x() * delta.x() + delta.y() * delta.y() < 2.25) {
+                return;
+            }
+            const bool isInitialDot = path.elementCount() == 2 //
+                && QLineF(path.elementAt(0), path.elementAt(1)).length() < 0.01;
+            if (isInitialDot) {
+                const QPointF start = d->lastFreehandPoint;
+                const QPointF mid = (start + point) * 0.5;
+                path.clear();
+                path.moveTo(start);
+                path.lineTo(mid);
+                if (isOverlay) {
+                    d->activeStrokePolyline = {start, mid};
+                }
+            } else {
+                const QPointF p0 = path.currentPosition();
+                const QPointF p1 = d->lastFreehandPoint;
+                const QPointF p2 = (p1 + point) * 0.5;
+                path.quadTo(p1, p2);
+                if (isOverlay) {
+                    const qreal chordLen = std::hypot(p1.x() - p0.x(), p1.y() - p0.y()) //
+                        + std::hypot(p2.x() - p1.x(), p2.y() - p1.y());
+                    const int steps = std::clamp(static_cast<int>(std::ceil(chordLen / 4.0)), 2, 16);
+                    d->activeStrokePolyline.reserve(d->activeStrokePolyline.size() + steps);
+                    for (int i = 1; i <= steps; ++i) {
+                        const qreal t = static_cast<qreal>(i) / steps;
+                        const qreal mt = 1.0 - t;
+                        d->activeStrokePolyline.append(mt * mt * p0 + 2.0 * mt * t * p1 + t * t * p2);
+                    }
+                }
+            }
+            d->lastFreehandPoint = point;
         }
         if (auto &stroke = std::get<Traits::Stroke::Opt>(item->traits()); //
             stroke && toolType == AnnotationTool::HighlighterTool) {
@@ -989,6 +1097,37 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
         return;
     }
 
+    if (isOverlay) {
+        ++d->activeStrokeVersion;
+        d->notifyViewportsActiveStroke();
+        return;
+    }
+
+    const bool useFastLiveVisual = d->isCreatingItem
+        && !isAnyOfToolType(toolType, AnnotationTool::TextTool, AnnotationTool::NumberTool);
+    if (useFastLiveVisual) {
+        if (auto &stroke = std::get<Traits::Stroke::Opt>(item->traits())) {
+            stroke->path.clear();
+        }
+        if (auto &visual = std::get<Traits::Visual::Opt>(item->traits())) {
+            QRectF rect = geometry->path.boundingRect();
+            qreal pad = 1.0;
+            if (auto &stroke = std::get<Traits::Stroke::Opt>(item->traits())) {
+                pad += stroke->pen.widthF() * 0.5;
+                if (toolType == AnnotationTool::ArrowTool) {
+                    pad += qMax(8.0, stroke->pen.widthF() * 3.0);
+                }
+            }
+            rect.adjust(-pad, -pad, pad, pad);
+            if (auto &shadow = std::get<Traits::Shadow::Opt>(item->traits()); shadow && shadow->enabled) {
+                rect += Traits::Shadow::margins;
+            }
+            visual->rect = rect;
+        }
+        d->setRepaintRegion(item->renderRect());
+        return;
+    }
+
     Traits::clearForInit(item->traits());
     Traits::fastInitOptTuple(item->traits());
 
@@ -1005,16 +1144,49 @@ void AnnotationDocument::finishItem()
     const auto &currentItem = d->history.currentItem();
     bool isSelected = d->selectedItemWrapper->d->selectedItem == currentItem;
     const auto &item = isSelected ? d->tempItem : currentItem;
+    const bool wasCreating = d->isCreatingItem;
+    const bool wasFreehandPoint = d->freehandPointActive;
+    const bool wasOverlay = d->freehandOverlayActive;
+    const QPointF finalFreehandPoint = d->lastFreehandPoint;
+
     if (!d->tool->isCreationTool() || !item || !Traits::canBeVisible(item->traits())) {
+        d->clearActiveStrokeState();
         return;
     }
 
+    const auto toolType = d->tool->type();
+    if (wasFreehandPoint && isAnyOfToolType(toolType, AnnotationTool::FreehandTool, AnnotationTool::HighlighterTool)) {
+        auto &geometry = std::get<Traits::Geometry::Opt>(item->traits());
+        if (geometry) {
+            auto &path = geometry->path;
+            if (path.elementCount() >= 2 && QLineF(path.currentPosition(), finalFreehandPoint).length() > 0.25) {
+                path.lineTo(finalFreehandPoint);
+            }
+        }
+    }
+
+    d->isCreatingItem = false;
+    d->freehandPointActive = false;
+    d->freehandOverlayActive = false;
+    d->activeStrokePolyline.clear();
+    if (wasOverlay) {
+        ++d->activeStrokeVersion;
+    }
+
+    Traits::clearForInit(item->traits());
     Traits::initOptTuple(item->traits());
     if (isSelected) {
         *currentItem = *item;
         d->selectedItemWrapper->d->reset();
         d->selectedItemWrapper->d->setSelectedItem(currentItem);
         Q_EMIT selectedItemWrapperChanged(); // re-evaluate qml bindings
+    }
+    if (wasCreating) {
+        d->setRepaintRegion(item->renderRect());
+        if (wasOverlay) {
+            // Bake immediately so the GPU overlay and annotations texture swap in the exact same frame.
+            syncImages(d.get());
+        }
     }
 }
 

@@ -10,13 +10,18 @@
 #include <QCursor>
 #include <QPainter>
 #include <QQuickWindow>
+#include <QSGClipNode>
 #include <QSGGeometry>
 #include <QSGGeometryNode>
-#include <QSGTextureMaterial>
-#include <QSGMaterialShader>
 #include <QSGImageNode>
+#include <QSGMaterialShader>
 #include <QSGTexture>
+#include <QSGTextureMaterial>
+#include <QSGVertexColorMaterial>
 #include <QScreen>
+#include <algorithm>
+#include <cmath>
+#include <vector>
 
 using namespace Qt::StringLiterals;
 
@@ -166,11 +171,12 @@ void BaseImageMaterialShader::updateSampledImage(RenderState &renderState [[mayb
 class BaseImageNode : public QSGGeometryNode
 {
     QRectF m_rect;
+    QRectF m_sourceRect;
     static constexpr QRectF m_normalizedSourceRect{0.0, 0.0, 1.0, 1.0};
 
 public:
-
     BaseImageNode(const UniformData::Ptr &uniformData)
+        : m_sourceRect(m_normalizedSourceRect)
     {
         setMaterial(new BaseImageMaterial(uniformData));
         setFlag(OwnsMaterial, true);
@@ -187,7 +193,21 @@ public:
             return;
         }
         m_rect = rect;
-        QSGGeometry::updateTexturedRectGeometry(geometry(), rect, m_normalizedSourceRect);
+        QSGGeometry::updateTexturedRectGeometry(geometry(), m_rect, m_sourceRect);
+        markDirty(DirtyGeometry);
+    }
+
+    void setSourceRect(const QRectF &sourceRect)
+    {
+        if (!texture()) {
+            return;
+        }
+        const auto normalizedRect = texture()->convertToNormalizedSourceRect(sourceRect);
+        if (normalizedRect == m_sourceRect) {
+            return;
+        }
+        m_sourceRect = normalizedRect;
+        QSGGeometry::updateTexturedRectGeometry(geometry(), m_rect, m_sourceRect);
         markDirty(DirtyGeometry);
     }
 
@@ -207,6 +227,226 @@ public:
         delete m->texture();
         m->setTexture(texture);
         markDirty(DirtyMaterial);
+    }
+};
+
+class ActiveStrokeNode : public QSGClipNode
+{
+    QSGGeometryNode *m_geomNode;
+    QRectF m_clipRect;
+    quint64 m_lastVersion = 0;
+    QRectF m_lastDestRect;
+    QRect m_lastImageView;
+
+    static void appendDisc(std::vector<QSGGeometry::ColoredPoint2D> &verts,
+                           float cx,
+                           float cy,
+                           float rIn,
+                           float rOut,
+                           uint8_t r,
+                           uint8_t g,
+                           uint8_t b,
+                           uint8_t a,
+                           int segments)
+    {
+        const float step = static_cast<float>(2.0 * M_PI / segments);
+        for (int i = 0; i < segments; ++i) {
+            const float a0 = i * step;
+            const float a1 = (i + 1) * step;
+            const float c0 = std::cos(a0);
+            const float s0 = std::sin(a0);
+            const float c1 = std::cos(a1);
+            const float s1 = std::sin(a1);
+
+            if (rIn > 0.0f) {
+                verts.push_back({cx, cy, r, g, b, a});
+                verts.push_back({cx + c0 * rIn, cy + s0 * rIn, r, g, b, a});
+                verts.push_back({cx + c1 * rIn, cy + s1 * rIn, r, g, b, a});
+            }
+
+            const float ix0 = cx + c0 * rIn;
+            const float iy0 = cy + s0 * rIn;
+            const float ix1 = cx + c1 * rIn;
+            const float iy1 = cy + s1 * rIn;
+            const float ox0 = cx + c0 * rOut;
+            const float oy0 = cy + s0 * rOut;
+            const float ox1 = cx + c1 * rOut;
+            const float oy1 = cy + s1 * rOut;
+
+            verts.push_back({ix0, iy0, r, g, b, a});
+            verts.push_back({ox0, oy0, 0, 0, 0, 0});
+            verts.push_back({ox1, oy1, 0, 0, 0, 0});
+
+            verts.push_back({ix0, iy0, r, g, b, a});
+            verts.push_back({ox1, oy1, 0, 0, 0, 0});
+            verts.push_back({ix1, iy1, r, g, b, a});
+        }
+    }
+
+    static void appendStrokePass(std::vector<QSGGeometry::ColoredPoint2D> &verts,
+                                 const std::vector<QPointF> &pts,
+                                 float halfWidth,
+                                 float aa,
+                                 const QColor &color,
+                                 float offsetX,
+                                 float offsetY)
+    {
+        const uint8_t a = static_cast<uint8_t>(std::clamp(color.alpha(), 0, 255));
+        const uint8_t r = static_cast<uint8_t>((color.red() * a + 127) / 255);
+        const uint8_t g = static_cast<uint8_t>((color.green() * a + 127) / 255);
+        const uint8_t b = static_cast<uint8_t>((color.blue() * a + 127) / 255);
+
+        const float rIn = std::max(0.0f, halfWidth - 0.5f * aa);
+        const float rOut = halfWidth + 0.5f * aa;
+
+        if (pts.size() == 1) {
+            appendDisc(verts, static_cast<float>(pts[0].x()) + offsetX, static_cast<float>(pts[0].y()) + offsetY, rIn, rOut, r, g, b, a, 16);
+            return;
+        }
+
+        appendDisc(verts, static_cast<float>(pts.front().x()) + offsetX, static_cast<float>(pts.front().y()) + offsetY, rIn, rOut, r, g, b, a, 14);
+        appendDisc(verts, static_cast<float>(pts.back().x()) + offsetX, static_cast<float>(pts.back().y()) + offsetY, rIn, rOut, r, g, b, a, 14);
+
+        for (size_t i = 0; i + 1 < pts.size(); ++i) {
+            const float x0 = static_cast<float>(pts[i].x()) + offsetX;
+            const float y0 = static_cast<float>(pts[i].y()) + offsetY;
+            const float x1 = static_cast<float>(pts[i + 1].x()) + offsetX;
+            const float y1 = static_cast<float>(pts[i + 1].y()) + offsetY;
+            const float dx = x1 - x0;
+            const float dy = y1 - y0;
+            const float len = std::hypot(dx, dy);
+            if (len < 1e-4f) {
+                continue;
+            }
+            const float nx = -dy / len;
+            const float ny = dx / len;
+
+            const float li0x = x0 + nx * rIn;
+            const float li0y = y0 + ny * rIn;
+            const float li1x = x1 + nx * rIn;
+            const float li1y = y1 + ny * rIn;
+            const float ri0x = x0 - nx * rIn;
+            const float ri0y = y0 - ny * rIn;
+            const float ri1x = x1 - nx * rIn;
+            const float ri1y = y1 - ny * rIn;
+
+            const float lo0x = x0 + nx * rOut;
+            const float lo0y = y0 + ny * rOut;
+            const float lo1x = x1 + nx * rOut;
+            const float lo1y = y1 + ny * rOut;
+            const float ro0x = x0 - nx * rOut;
+            const float ro0y = y0 - ny * rOut;
+            const float ro1x = x1 - nx * rOut;
+            const float ro1y = y1 - ny * rOut;
+
+            // Core ribbon
+            if (rIn > 0.0f) {
+                verts.push_back({li0x, li0y, r, g, b, a});
+                verts.push_back({ri0x, ri0y, r, g, b, a});
+                verts.push_back({ri1x, ri1y, r, g, b, a});
+
+                verts.push_back({li0x, li0y, r, g, b, a});
+                verts.push_back({ri1x, ri1y, r, g, b, a});
+                verts.push_back({li1x, li1y, r, g, b, a});
+            }
+
+            // Left AA feather
+            verts.push_back({lo0x, lo0y, 0, 0, 0, 0});
+            verts.push_back({li0x, li0y, r, g, b, a});
+            verts.push_back({li1x, li1y, r, g, b, a});
+
+            verts.push_back({lo0x, lo0y, 0, 0, 0, 0});
+            verts.push_back({li1x, li1y, r, g, b, a});
+            verts.push_back({lo1x, lo1y, 0, 0, 0, 0});
+
+            // Right AA feather
+            verts.push_back({ri0x, ri0y, r, g, b, a});
+            verts.push_back({ro0x, ro0y, 0, 0, 0, 0});
+            verts.push_back({ro1x, ro1y, 0, 0, 0, 0});
+
+            verts.push_back({ri0x, ri0y, r, g, b, a});
+            verts.push_back({ro1x, ro1y, 0, 0, 0, 0});
+            verts.push_back({ri1x, ri1y, r, g, b, a});
+
+            if (i > 0) {
+                appendDisc(verts, x0, y0, rIn, rOut, r, g, b, a, 8);
+            }
+        }
+    }
+
+public:
+    ActiveStrokeNode()
+        : m_geomNode(new QSGGeometryNode)
+    {
+        setIsRectangular(true);
+        auto *g = new QSGGeometry(QSGGeometry::defaultAttributes_ColoredPoint2D(), 0);
+        g->setDrawingMode(QSGGeometry::DrawTriangles);
+        m_geomNode->setGeometry(g);
+        m_geomNode->setFlag(QSGNode::OwnsGeometry, true);
+        m_geomNode->setMaterial(new QSGVertexColorMaterial);
+        m_geomNode->setFlag(QSGNode::OwnsMaterial, true);
+        appendChildNode(m_geomNode);
+    }
+
+    void updateStroke(const AnnotationDocumentPrivate *doc, const QRectF &destRect, const QRect &imageView, qreal windowDpr)
+    {
+        if (m_clipRect != destRect) {
+            m_clipRect = destRect;
+            setClipRect(destRect);
+        }
+
+        if (!doc || !doc->freehandOverlayActive || doc->activeStrokePolyline.isEmpty() || destRect.isEmpty() || imageView.isEmpty()) {
+            if (m_geomNode->geometry()->vertexCount() != 0) {
+                m_geomNode->geometry()->allocate(0);
+                m_geomNode->markDirty(QSGNode::DirtyGeometry);
+            }
+            m_lastVersion = doc ? doc->activeStrokeVersion : 0;
+            return;
+        }
+
+        if (m_lastVersion == doc->activeStrokeVersion && m_lastDestRect == destRect && m_lastImageView == imageView) {
+            return;
+        }
+        m_lastVersion = doc->activeStrokeVersion;
+        m_lastDestRect = destRect;
+        m_lastImageView = imageView;
+
+        const qreal imageDpr = doc->imageDpr;
+        const qreal scaleX = destRect.width() / imageView.width();
+        const qreal scaleY = destRect.height() / imageView.height();
+        const QTransform renderTx = doc->renderTransform.toTransform();
+
+        std::vector<QPointF> vpPts;
+        vpPts.reserve(static_cast<size_t>(doc->activeStrokePolyline.size()));
+        for (const QPointF &pDoc : doc->activeStrokePolyline) {
+            const QPointF pLog = renderTx.map(pDoc);
+            const qreal px = pLog.x() * imageDpr;
+            const qreal py = pLog.y() * imageDpr;
+            vpPts.emplace_back(destRect.x() + (px - imageView.x()) * scaleX,
+                               destRect.y() + (py - imageView.y()) * scaleY);
+        }
+
+        const qreal docScale = Utils::combinedScale(doc->transform);
+        const float halfWidth = static_cast<float>(0.5 * doc->activeStrokeWidth * docScale * imageDpr * scaleX);
+        const float aa = static_cast<float>(1.0 / std::max<qreal>(1.0, windowDpr));
+
+        std::vector<QSGGeometry::ColoredPoint2D> verts;
+        verts.reserve(vpPts.size() * 72);
+
+        if (doc->activeStrokeShadow) {
+            const float sx = static_cast<float>(Traits::Shadow::xOffset * imageDpr * scaleX);
+            const float sy = static_cast<float>(Traits::Shadow::yOffset * imageDpr * scaleY);
+            appendStrokePass(verts, vpPts, halfWidth + 1.0f, std::max(aa * 4.0f, 3.0f), QColor(0, 0, 0, 64), sx, sy);
+        }
+
+        appendStrokePass(verts, vpPts, halfWidth, aa, doc->activeStrokeColor, 0.0f, 0.0f);
+
+        auto *g = m_geomNode->geometry();
+        g->allocate(static_cast<int>(verts.size()));
+        if (!verts.empty()) {
+            memcpy(g->vertexDataAsColoredPoint2D(), verts.data(), verts.size() * sizeof(QSGGeometry::ColoredPoint2D));
+        }
+        m_geomNode->markDirty(QSGNode::DirtyGeometry);
     }
 };
 
@@ -252,16 +492,19 @@ class AnnotationViewportNode : public QSGNode
 {
     BaseImageNode *m_baseImageNode;
     QSGImageNode *m_annotationsNode;
+    ActiveStrokeNode *m_activeStrokeNode;
 
 public:
-    AnnotationViewportNode(BaseImageNode *baseImageNode, QSGImageNode *annotationsNode)
+    AnnotationViewportNode(BaseImageNode *baseImageNode, QSGImageNode *annotationsNode, ActiveStrokeNode *activeStrokeNode)
         : QSGNode()
         , m_baseImageNode(baseImageNode)
         , m_annotationsNode(annotationsNode)
+        , m_activeStrokeNode(activeStrokeNode)
     {
         appendChildNode(baseImageNode);
         annotationsNode->setOwnsTexture(true);
         appendChildNode(annotationsNode);
+        appendChildNode(activeStrokeNode);
     }
     BaseImageNode *baseImageNode() const
     {
@@ -270,6 +513,10 @@ public:
     QSGImageNode *annotationsNode() const
     {
         return m_annotationsNode;
+    }
+    ActiveStrokeNode *activeStrokeNode() const
+    {
+        return m_activeStrokeNode;
     }
 };
 
@@ -285,6 +532,9 @@ AnnotationViewport::AnnotationViewport(QQuickItem *parent)
 
 AnnotationViewport::~AnnotationViewport() noexcept
 {
+    if (d->document) {
+        d->document->d->viewports.removeOne(this);
+    }
     d->setPressed(false);
     s_viewportInstances.removeOne(this);
 }
@@ -301,8 +551,6 @@ void AnnotationViewport::setViewportRect(const QRectF &rect)
     }
     d->viewportRect = rect;
     Q_EMIT viewportRectChanged();
-    d->updateBaseImageTexture = true;
-    d->updateAnnotationsTexture = true;
     update();
 }
 
@@ -318,22 +566,28 @@ void AnnotationViewport::setDocument(AnnotationDocument *doc)
     }
 
     if (d->document) {
+        d->document->d->viewports.removeOne(this);
         disconnect(d->document, nullptr, this, nullptr);
     }
 
     d->document = doc;
-    auto updateTextures = [this](AnnotationDocument::RepaintTypes types) {
-        using RepaintType = AnnotationDocument::RepaintType;
-        d->updateBaseImageTexture |= types.testFlag(RepaintType::BaseImage);
-        d->updateAnnotationsTexture |= types.testFlag(RepaintType::Annotations);
-        if (d->updateBaseImageTexture || d->updateAnnotationsTexture) {
-            update();
-        }
-    };
-    connect(doc, &AnnotationDocument::repainted, this, updateTextures);
-    connect(doc->tool(), &AnnotationTool::typeChanged, this, [this] {
-        d->setCursorForToolType();
-    });
+    if (doc) {
+        doc->d->viewports.append(this);
+        auto updateTextures = [this](AnnotationDocument::RepaintTypes types) {
+            using RepaintType = AnnotationDocument::RepaintType;
+            d->updateBaseImageTexture |= types.testFlag(RepaintType::BaseImage);
+            d->updateAnnotationsTexture |= types.testFlag(RepaintType::Annotations);
+            if (d->updateBaseImageTexture || d->updateAnnotationsTexture) {
+                update();
+            }
+        };
+        connect(doc, &AnnotationDocument::repainted, this, updateTextures);
+        connect(doc->tool(), &AnnotationTool::typeChanged, this, [this] {
+            d->setCursorForToolType();
+        });
+    }
+    d->updateBaseImageTexture = true;
+    d->updateAnnotationsTexture = true;
     Q_EMIT documentChanged();
     update();
 }
@@ -673,7 +927,8 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
     auto node = static_cast<AnnotationViewportNode *>(oldNode);
     if (!node) {
         node = new AnnotationViewportNode(new BaseImageNode(d->uniformData), //
-                                          window->createImageNode());
+                                          window->createImageNode(),
+                                          new ActiveStrokeNode());
         auto baseImageMaterial = static_cast<BaseImageMaterial *>(node->baseImageNode()->material());
         baseImageMaterial->setFiltering(QSGTexture::Linear);
         node->annotationsNode()->setFiltering(QSGTexture::Linear);
@@ -689,25 +944,16 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
     const auto canvasRect = d->document->canvasRect();
     const auto canvasView = canvasRect.intersected(d->viewportRect.translated(canvasRect.topLeft()));
     const auto logicalImageView = canvasView.translated(-canvasRect.topLeft());
-    auto windowImageSize = (logicalImageView.size() * windowDpr).toSize();
-    const auto imageView = QRectF(logicalImageView.topLeft() * imageDpr, windowImageSize.toSizeF() / imageScale).toRect();
+    auto windowImageSize = (logicalImageView.size() * windowDpr);
+    const auto imageView = QRectF(logicalImageView.topLeft() * imageDpr, windowImageSize / imageScale).toRect();
     windowImageSize = {imageView.size() * imageScale};
-
-    auto getImage = [&](const QImage &source) -> QImage {
-        const auto sourceBounds = source.rect();
-        auto image = imageView == sourceBounds ? source : source.copy(imageView);
-        if (image.isNull() || qFuzzyCompare(imageScale, 1)) {
-            return image;
-        }
-        return image.scaled(windowImageSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    };
 
     auto baseImageNode = node->baseImageNode();
     if (d->uniformData->dirtyFlags != UniformData::DirtyFlag::None) {
         baseImageNode->markDirty(BaseImageNode::DirtyMaterial);
     }
     if (!baseImageNode->texture() || d->updateBaseImageTexture) {
-        auto image = getImage(d->document->canvasBaseImage());
+        const auto image = d->document->canvasBaseImage();
         QQuickWindow::CreateTextureOptions createTextureOptions = QQuickWindow::TextureHasMipmaps;
         if (image.hasAlphaChannel()) {
             createTextureOptions |= QQuickWindow::TextureHasAlphaChannel;
@@ -720,23 +966,30 @@ QSGNode *AnnotationViewport::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeDa
 
     auto annotationsNode = node->annotationsNode();
     if (!annotationsNode->texture() || d->updateAnnotationsTexture) {
-        annotationsNode->setTexture(window->createTextureFromImage(getImage(d->document->annotationsImage())));
+        annotationsNode->setTexture(window->createTextureFromImage(d->document->annotationsImage()));
         d->updateAnnotationsTexture = false;
     }
 
-    auto setupImageNode = [&](auto *node) {
-        auto size = node->texture()->textureSize().toSizeF() / windowDpr;
-        if (!size.isEmpty()) {
-            QPointF pos(std::round((width() - size.width()) / 2 * windowDpr) / windowDpr, //
-                        std::round((height() - size.height()) / 2 * windowDpr) / windowDpr);
-            node->setRect({pos, size});
+    QRectF destRect;
+    auto size = windowImageSize / windowDpr;
+    if (!size.isEmpty()) {
+        QPointF pos(std::round((width() - size.width()) / 2 * windowDpr) / windowDpr, //
+                    std::round((height() - size.height()) / 2 * windowDpr) / windowDpr);
+        destRect = {pos, size};
+    }
+
+    auto setupImageNode = [&](auto *imageNode) {
+        if (imageNode->texture() && !imageNode->texture()->textureSize().isEmpty() && !destRect.isEmpty()) {
+            imageNode->setRect(destRect);
+            imageNode->setSourceRect(imageView);
         } else {
-            node->setRect({});
+            imageNode->setRect({});
         }
     };
 
     setupImageNode(baseImageNode);
     setupImageNode(annotationsNode);
+    node->activeStrokeNode()->updateStroke(d->document->d.get(), destRect, imageView, windowDpr);
 
     return node;
 }
