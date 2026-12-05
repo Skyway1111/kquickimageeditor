@@ -971,7 +971,7 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
             }
         } else {
             const QPointF delta = point - d->lastFreehandPoint;
-            if (delta.x() * delta.x() + delta.y() * delta.y() < 2.25) {
+            if (delta.x() * delta.x() + delta.y() * delta.y() < 6.25) {
                 return;
             }
             const bool isInitialDot = path.elementCount() == 2 //
@@ -991,9 +991,15 @@ void AnnotationDocument::continueItem(const QPointF &point, ContinueOptions opti
                 const QPointF p2 = (p1 + point) * 0.5;
                 path.quadTo(p1, p2);
                 if (isOverlay) {
-                    const qreal chordLen = std::hypot(p1.x() - p0.x(), p1.y() - p0.y()) //
-                        + std::hypot(p2.x() - p1.x(), p2.y() - p1.y());
-                    const int steps = std::clamp(static_cast<int>(std::ceil(chordLen / 4.0)), 2, 16);
+                    // Flatness = max distance of quadratic Bezier from chord p0->p2 = 0.5 * dist(p1, midpoint(p0, p2))
+                    const QPointF chordMid = (p0 + p2) * 0.5;
+                    const qreal flatness = std::hypot(p1.x() - chordMid.x(), p1.y() - chordMid.y()) * 0.5;
+                    int steps = 1;
+                    if (flatness > 0.35) {
+                        const qreal chordLen = std::hypot(p1.x() - p0.x(), p1.y() - p0.y()) //
+                            + std::hypot(p2.x() - p1.x(), p2.y() - p1.y());
+                        steps = std::clamp(static_cast<int>(std::ceil(chordLen / 6.0)), 2, 8);
+                    }
                     d->activeStrokePolyline.reserve(d->activeStrokePolyline.size() + steps);
                     for (int i = 1; i <= steps; ++i) {
                         const qreal t = static_cast<qreal>(i) / steps;

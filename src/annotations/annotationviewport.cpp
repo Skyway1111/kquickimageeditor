@@ -232,13 +232,30 @@ public:
 
 class ActiveStrokeNode : public QSGClipNode
 {
-    QSGGeometryNode *m_geomNode;
+    static constexpr size_t kMaxChunkVertices = 32000;
+
+    struct MeshChunk {
+        std::vector<QSGGeometry::ColoredPoint2D> verts;
+        std::vector<uint16_t> indices;
+    };
+
+    std::vector<QSGGeometryNode *> m_chunkNodes;
     QRectF m_clipRect;
     quint64 m_lastVersion = 0;
     QRectF m_lastDestRect;
     QRect m_lastImageView;
 
-    static void appendDisc(std::vector<QSGGeometry::ColoredPoint2D> &verts,
+    static MeshChunk &ensureSpace(std::vector<MeshChunk> &chunks, size_t neededVerts)
+    {
+        if (chunks.empty() || chunks.back().verts.size() + neededVerts > kMaxChunkVertices) {
+            chunks.emplace_back();
+            chunks.back().verts.reserve(1024);
+            chunks.back().indices.reserve(3072);
+        }
+        return chunks.back();
+    }
+
+    static void appendDisc(std::vector<MeshChunk> &chunks,
                            float cx,
                            float cy,
                            float rIn,
@@ -249,41 +266,89 @@ class ActiveStrokeNode : public QSGClipNode
                            uint8_t a,
                            int segments)
     {
+        auto &chunk = ensureSpace(chunks, static_cast<size_t>(1 + 2 * segments));
+        const uint16_t centerIdx = static_cast<uint16_t>(chunk.verts.size());
+        chunk.verts.push_back({cx, cy, r, g, b, a});
+
+        const uint16_t ringBase = static_cast<uint16_t>(chunk.verts.size());
         const float step = static_cast<float>(2.0 * M_PI / segments);
         for (int i = 0; i < segments; ++i) {
-            const float a0 = i * step;
-            const float a1 = (i + 1) * step;
-            const float c0 = std::cos(a0);
-            const float s0 = std::sin(a0);
-            const float c1 = std::cos(a1);
-            const float s1 = std::sin(a1);
+            const float ang = i * step;
+            const float c = std::cos(ang);
+            const float s = std::sin(ang);
+            chunk.verts.push_back({cx + c * rIn, cy + s * rIn, r, g, b, a});
+            chunk.verts.push_back({cx + c * rOut, cy + s * rOut, 0, 0, 0, 0});
+        }
+
+        for (int i = 0; i < segments; ++i) {
+            const int next = (i + 1) % segments;
+            const uint16_t in0 = static_cast<uint16_t>(ringBase + 2 * i);
+            const uint16_t out0 = static_cast<uint16_t>(in0 + 1);
+            const uint16_t in1 = static_cast<uint16_t>(ringBase + 2 * next);
+            const uint16_t out1 = static_cast<uint16_t>(in1 + 1);
 
             if (rIn > 0.0f) {
-                verts.push_back({cx, cy, r, g, b, a});
-                verts.push_back({cx + c0 * rIn, cy + s0 * rIn, r, g, b, a});
-                verts.push_back({cx + c1 * rIn, cy + s1 * rIn, r, g, b, a});
+                chunk.indices.push_back(centerIdx);
+                chunk.indices.push_back(in0);
+                chunk.indices.push_back(in1);
             }
-
-            const float ix0 = cx + c0 * rIn;
-            const float iy0 = cy + s0 * rIn;
-            const float ix1 = cx + c1 * rIn;
-            const float iy1 = cy + s1 * rIn;
-            const float ox0 = cx + c0 * rOut;
-            const float oy0 = cy + s0 * rOut;
-            const float ox1 = cx + c1 * rOut;
-            const float oy1 = cy + s1 * rOut;
-
-            verts.push_back({ix0, iy0, r, g, b, a});
-            verts.push_back({ox0, oy0, 0, 0, 0, 0});
-            verts.push_back({ox1, oy1, 0, 0, 0, 0});
-
-            verts.push_back({ix0, iy0, r, g, b, a});
-            verts.push_back({ox1, oy1, 0, 0, 0, 0});
-            verts.push_back({ix1, iy1, r, g, b, a});
+            chunk.indices.push_back(in0);
+            chunk.indices.push_back(out0);
+            chunk.indices.push_back(out1);
+            chunk.indices.push_back(in0);
+            chunk.indices.push_back(out1);
+            chunk.indices.push_back(in1);
         }
     }
 
-    static void appendStrokePass(std::vector<QSGGeometry::ColoredPoint2D> &verts,
+    static void emitQuadRow(MeshChunk &chunk,
+                            float px,
+                            float py,
+                            float nx,
+                            float ny,
+                            float rIn,
+                            float rOut,
+                            uint8_t r,
+                            uint8_t g,
+                            uint8_t b,
+                            uint8_t a)
+    {
+        chunk.verts.push_back({px + nx * rOut, py + ny * rOut, 0, 0, 0, 0});
+        chunk.verts.push_back({px + nx * rIn, py + ny * rIn, r, g, b, a});
+        chunk.verts.push_back({px - nx * rIn, py - ny * rIn, r, g, b, a});
+        chunk.verts.push_back({px - nx * rOut, py - ny * rOut, 0, 0, 0, 0});
+    }
+
+    static void connectRows(MeshChunk &chunk, uint16_t prevBase, uint16_t curBase, bool hasCore)
+    {
+        // Left AA skirt (0-1)
+        chunk.indices.push_back(prevBase + 0);
+        chunk.indices.push_back(prevBase + 1);
+        chunk.indices.push_back(curBase + 1);
+        chunk.indices.push_back(prevBase + 0);
+        chunk.indices.push_back(curBase + 1);
+        chunk.indices.push_back(curBase + 0);
+
+        // Core ribbon (1-2)
+        if (hasCore) {
+            chunk.indices.push_back(prevBase + 1);
+            chunk.indices.push_back(prevBase + 2);
+            chunk.indices.push_back(curBase + 2);
+            chunk.indices.push_back(prevBase + 1);
+            chunk.indices.push_back(curBase + 2);
+            chunk.indices.push_back(curBase + 1);
+        }
+
+        // Right AA skirt (2-3)
+        chunk.indices.push_back(prevBase + 2);
+        chunk.indices.push_back(prevBase + 3);
+        chunk.indices.push_back(curBase + 3);
+        chunk.indices.push_back(prevBase + 2);
+        chunk.indices.push_back(curBase + 3);
+        chunk.indices.push_back(curBase + 2);
+    }
+
+    static void appendStrokePass(std::vector<MeshChunk> &chunks,
                                  const std::vector<QPointF> &pts,
                                  float halfWidth,
                                  float aa,
@@ -298,94 +363,141 @@ class ActiveStrokeNode : public QSGClipNode
 
         const float rIn = std::max(0.0f, halfWidth - 0.5f * aa);
         const float rOut = halfWidth + 0.5f * aa;
+        const bool hasCore = rIn > 0.0f;
 
-        if (pts.size() == 1) {
-            appendDisc(verts, static_cast<float>(pts[0].x()) + offsetX, static_cast<float>(pts[0].y()) + offsetY, rIn, rOut, r, g, b, a, 16);
+        // Filter out near-duplicate consecutive viewport points
+        std::vector<QPointF> clean;
+        clean.reserve(pts.size());
+        for (const QPointF &p : pts) {
+            const QPointF shifted(p.x() + offsetX, p.y() + offsetY);
+            if (clean.empty() || std::hypot(shifted.x() - clean.back().x(), shifted.y() - clean.back().y()) >= 0.25) {
+                clean.push_back(shifted);
+            }
+        }
+        if (clean.empty()) {
+            return;
+        }
+        if (clean.size() == 1) {
+            appendDisc(chunks, static_cast<float>(clean[0].x()), static_cast<float>(clean[0].y()), rIn, rOut, r, g, b, a, 16);
             return;
         }
 
-        appendDisc(verts, static_cast<float>(pts.front().x()) + offsetX, static_cast<float>(pts.front().y()) + offsetY, rIn, rOut, r, g, b, a, 14);
-        appendDisc(verts, static_cast<float>(pts.back().x()) + offsetX, static_cast<float>(pts.back().y()) + offsetY, rIn, rOut, r, g, b, a, 14);
+        // Start & end round caps
+        appendDisc(chunks, static_cast<float>(clean.front().x()), static_cast<float>(clean.front().y()), rIn, rOut, r, g, b, a, 14);
+        appendDisc(chunks, static_cast<float>(clean.back().x()), static_cast<float>(clean.back().y()), rIn, rOut, r, g, b, a, 14);
 
-        for (size_t i = 0; i + 1 < pts.size(); ++i) {
-            const float x0 = static_cast<float>(pts[i].x()) + offsetX;
-            const float y0 = static_cast<float>(pts[i].y()) + offsetY;
-            const float x1 = static_cast<float>(pts[i + 1].x()) + offsetX;
-            const float y1 = static_cast<float>(pts[i + 1].y()) + offsetY;
-            const float dx = x1 - x0;
-            const float dy = y1 - y0;
+        auto unitNormal = [](const QPointF &aPt, const QPointF &bPt) -> std::pair<float, float> {
+            const float dx = static_cast<float>(bPt.x() - aPt.x());
+            const float dy = static_cast<float>(bPt.y() - aPt.y());
             const float len = std::hypot(dx, dy);
             if (len < 1e-4f) {
-                continue;
+                return {0.0f, 1.0f};
             }
-            const float nx = -dy / len;
-            const float ny = dx / len;
+            return {-dy / len, dx / len};
+        };
 
-            const float li0x = x0 + nx * rIn;
-            const float li0y = y0 + ny * rIn;
-            const float li1x = x1 + nx * rIn;
-            const float li1y = y1 + ny * rIn;
-            const float ri0x = x0 - nx * rIn;
-            const float ri0y = y0 - ny * rIn;
-            const float ri1x = x1 - nx * rIn;
-            const float ri1y = y1 - ny * rIn;
+        auto [n0x, n0y] = unitNormal(clean[0], clean[1]);
+        bool hasPrevRow = false;
+        uint16_t prevRowBase = 0;
 
-            const float lo0x = x0 + nx * rOut;
-            const float lo0y = y0 + ny * rOut;
-            const float lo1x = x1 + nx * rOut;
-            const float lo1y = y1 + ny * rOut;
-            const float ro0x = x0 - nx * rOut;
-            const float ro0y = y0 - ny * rOut;
-            const float ro1x = x1 - nx * rOut;
-            const float ro1y = y1 - ny * rOut;
+        auto startStripAt = [&](float px, float py, float nx, float ny) {
+            auto &chunk = ensureSpace(chunks, 8);
+            prevRowBase = static_cast<uint16_t>(chunk.verts.size());
+            emitQuadRow(chunk, px, py, nx, ny, rIn, rOut, r, g, b, a);
+            hasPrevRow = true;
+        };
 
-            // Core ribbon
-            if (rIn > 0.0f) {
-                verts.push_back({li0x, li0y, r, g, b, a});
-                verts.push_back({ri0x, ri0y, r, g, b, a});
-                verts.push_back({ri1x, ri1y, r, g, b, a});
+        startStripAt(static_cast<float>(clean[0].x()), static_cast<float>(clean[0].y()), n0x, n0y);
 
-                verts.push_back({li0x, li0y, r, g, b, a});
-                verts.push_back({ri1x, ri1y, r, g, b, a});
-                verts.push_back({li1x, li1y, r, g, b, a});
+        for (size_t i = 1; i < clean.size(); ++i) {
+            const float px = static_cast<float>(clean[i].x());
+            const float py = static_cast<float>(clean[i].y());
+            auto [inNx, inNy] = unitNormal(clean[i - 1], clean[i]);
+
+            float mx = inNx;
+            float my = inNy;
+            float miterScale = 1.0f;
+            bool sharpTurn = false;
+
+            if (i + 1 < clean.size()) {
+                auto [outNx, outNy] = unitNormal(clean[i], clean[i + 1]);
+                const float dotN = inNx * outNx + inNy * outNy;
+                if (dotN < 0.25f) {
+                    sharpTurn = true;
+                } else {
+                    const float sx = inNx + outNx;
+                    const float sy = inNy + outNy;
+                    const float slen = std::hypot(sx, sy);
+                    if (slen > 1e-3f) {
+                        mx = sx / slen;
+                        my = sy / slen;
+                        const float denom = mx * inNx + my * inNy;
+                        miterScale = denom > 0.5f ? std::min(1.6f, 1.0f / denom) : 1.6f;
+                    }
+                }
             }
 
-            // Left AA feather
-            verts.push_back({lo0x, lo0y, 0, 0, 0, 0});
-            verts.push_back({li0x, li0y, r, g, b, a});
-            verts.push_back({li1x, li1y, r, g, b, a});
+            if (sharpTurn) {
+                // Finish incoming segment cleanly, place a small round join, start outgoing segment
+                if (hasPrevRow && !chunks.empty() && chunks.back().verts.size() + 4 <= kMaxChunkVertices) {
+                    auto &chunk = chunks.back();
+                    const uint16_t endBase = static_cast<uint16_t>(chunk.verts.size());
+                    emitQuadRow(chunk, px, py, inNx, inNy, rIn, rOut, r, g, b, a);
+                    connectRows(chunk, prevRowBase, endBase, hasCore);
+                }
+                appendDisc(chunks, px, py, rIn, rOut, r, g, b, a, 10);
+                auto [outNx, outNy] = unitNormal(clean[i], clean[i + 1]);
+                startStripAt(px, py, outNx, outNy);
+            } else {
+                // If current chunk is near capacity, finish on current chunk and restart seamlessly on next chunk
+                if (!hasPrevRow || chunks.empty() || chunks.back().verts.size() + 4 > kMaxChunkVertices) {
+                    const float prevPx = static_cast<float>(clean[i - 1].x());
+                    const float prevPy = static_cast<float>(clean[i - 1].y());
+                    startStripAt(prevPx, prevPy, inNx, inNy);
+                }
+                auto &chunk = chunks.back();
+                const uint16_t curBase = static_cast<uint16_t>(chunk.verts.size());
+                emitQuadRow(chunk, px, py, mx, my, rIn * miterScale, rOut * miterScale, r, g, b, a);
+                connectRows(chunk, prevRowBase, curBase, hasCore);
+                prevRowBase = curBase;
+                hasPrevRow = true;
+            }
+        }
+    }
 
-            verts.push_back({lo0x, lo0y, 0, 0, 0, 0});
-            verts.push_back({li1x, li1y, r, g, b, a});
-            verts.push_back({lo1x, lo1y, 0, 0, 0, 0});
+    void syncChunkNodes(const std::vector<MeshChunk> &chunks)
+    {
+        while (m_chunkNodes.size() < chunks.size()) {
+            auto *geomNode = new QSGGeometryNode;
+            auto *g = new QSGGeometry(QSGGeometry::defaultAttributes_ColoredPoint2D(), 0, 0, QSGGeometry::UnsignedShortType);
+            g->setDrawingMode(QSGGeometry::DrawTriangles);
+            geomNode->setGeometry(g);
+            geomNode->setFlag(QSGNode::OwnsGeometry, true);
+            geomNode->setMaterial(new QSGVertexColorMaterial);
+            geomNode->setFlag(QSGNode::OwnsMaterial, true);
+            appendChildNode(geomNode);
+            m_chunkNodes.push_back(geomNode);
+        }
 
-            // Right AA feather
-            verts.push_back({ri0x, ri0y, r, g, b, a});
-            verts.push_back({ro0x, ro0y, 0, 0, 0, 0});
-            verts.push_back({ro1x, ro1y, 0, 0, 0, 0});
-
-            verts.push_back({ri0x, ri0y, r, g, b, a});
-            verts.push_back({ro1x, ro1y, 0, 0, 0, 0});
-            verts.push_back({ri1x, ri1y, r, g, b, a});
-
-            if (i > 0) {
-                appendDisc(verts, x0, y0, rIn, rOut, r, g, b, a, 8);
+        for (size_t i = 0; i < m_chunkNodes.size(); ++i) {
+            auto *geomNode = m_chunkNodes[i];
+            auto *g = geomNode->geometry();
+            if (i < chunks.size() && !chunks[i].verts.empty() && !chunks[i].indices.empty()) {
+                g->allocate(static_cast<int>(chunks[i].verts.size()), static_cast<int>(chunks[i].indices.size()));
+                memcpy(g->vertexDataAsColoredPoint2D(), chunks[i].verts.data(), chunks[i].verts.size() * sizeof(QSGGeometry::ColoredPoint2D));
+                memcpy(g->indexDataAsUShort(), chunks[i].indices.data(), chunks[i].indices.size() * sizeof(uint16_t));
+                geomNode->markDirty(QSGNode::DirtyGeometry);
+            } else if (g->vertexCount() != 0 || g->indexCount() != 0) {
+                g->allocate(0, 0);
+                geomNode->markDirty(QSGNode::DirtyGeometry);
             }
         }
     }
 
 public:
     ActiveStrokeNode()
-        : m_geomNode(new QSGGeometryNode)
     {
         setIsRectangular(true);
-        auto *g = new QSGGeometry(QSGGeometry::defaultAttributes_ColoredPoint2D(), 0);
-        g->setDrawingMode(QSGGeometry::DrawTriangles);
-        m_geomNode->setGeometry(g);
-        m_geomNode->setFlag(QSGNode::OwnsGeometry, true);
-        m_geomNode->setMaterial(new QSGVertexColorMaterial);
-        m_geomNode->setFlag(QSGNode::OwnsMaterial, true);
-        appendChildNode(m_geomNode);
     }
 
     void updateStroke(const AnnotationDocumentPrivate *doc, const QRectF &destRect, const QRect &imageView, qreal windowDpr)
@@ -396,10 +508,7 @@ public:
         }
 
         if (!doc || !doc->freehandOverlayActive || doc->activeStrokePolyline.isEmpty() || destRect.isEmpty() || imageView.isEmpty()) {
-            if (m_geomNode->geometry()->vertexCount() != 0) {
-                m_geomNode->geometry()->allocate(0);
-                m_geomNode->markDirty(QSGNode::DirtyGeometry);
-            }
+            syncChunkNodes({});
             m_lastVersion = doc ? doc->activeStrokeVersion : 0;
             return;
         }
@@ -430,23 +539,15 @@ public:
         const float halfWidth = static_cast<float>(0.5 * doc->activeStrokeWidth * docScale * imageDpr * scaleX);
         const float aa = static_cast<float>(1.0 / std::max<qreal>(1.0, windowDpr));
 
-        std::vector<QSGGeometry::ColoredPoint2D> verts;
-        verts.reserve(vpPts.size() * 72);
-
+        std::vector<MeshChunk> chunks;
         if (doc->activeStrokeShadow) {
             const float sx = static_cast<float>(Traits::Shadow::xOffset * imageDpr * scaleX);
             const float sy = static_cast<float>(Traits::Shadow::yOffset * imageDpr * scaleY);
-            appendStrokePass(verts, vpPts, halfWidth + 1.0f, std::max(aa * 4.0f, 3.0f), QColor(0, 0, 0, 64), sx, sy);
+            appendStrokePass(chunks, vpPts, halfWidth + 1.0f, std::max(aa * 4.0f, 3.0f), QColor(0, 0, 0, 64), sx, sy);
         }
+        appendStrokePass(chunks, vpPts, halfWidth, aa, doc->activeStrokeColor, 0.0f, 0.0f);
 
-        appendStrokePass(verts, vpPts, halfWidth, aa, doc->activeStrokeColor, 0.0f, 0.0f);
-
-        auto *g = m_geomNode->geometry();
-        g->allocate(static_cast<int>(verts.size()));
-        if (!verts.empty()) {
-            memcpy(g->vertexDataAsColoredPoint2D(), verts.data(), verts.size() * sizeof(QSGGeometry::ColoredPoint2D));
-        }
-        m_geomNode->markDirty(QSGNode::DirtyGeometry);
+        syncChunkNodes(chunks);
     }
 };
 
