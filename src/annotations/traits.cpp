@@ -317,6 +317,19 @@ QPainterPath Traits::createInteractivePath(const OptTuple &traits)
 {
     auto &geometry = std::get<Geometry::Opt>(traits);
     auto &stroke = std::get<Stroke::Opt>(traits);
+    auto &fill = std::get<Fill::Opt>(traits);
+    auto &text = std::get<Text::Opt>(traits);
+
+    // Stroke-only annotations (Freehand, Highlighter, Line, Arrow):
+    // Avoid O((N+K)^2) planar boolean unions (`|=`) and `simplified()` on self-intersecting paths.
+    if (stroke && stroke->isValid() && !fill && !text && geometry && geometry->isValid()) {
+        QPen hitPen = stroke->pen;
+        hitPen.setWidthF(hitPen.widthF() + 2.0);
+        QPainterPath mousePath = createStrokePath(traits, &hitPen);
+        mousePath.setFillRule(Qt::WindingFill);
+        return mousePath;
+    }
+
     QPainterPath mousePath;
     if (geometry && geometry->isValid()) {
         mousePath = geometry->path;
